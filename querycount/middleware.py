@@ -1,216 +1,252 @@
+"""
+Middleware that prints the number of database queries for each request to the
+runserver console (stderr). Originally inspired by a blog post by David
+Szotten.
+
+Queries are reported in two phases per database alias:
+
+- **REQUEST**: queries that ran before this middleware saw the request
+  (e.g. in earlier middleware).
+- **RESPONSE**: queries that ran after that point (views, templates, later
+  middleware) up to when the response passed back through this middleware.
+
+All per-request state lives on a ``RequestStats`` object attached to the
+request, so concurrent requests (threaded runserver, ASGI) don't interfere.
+"""
+
 import re
 import sys
 import timeit
 from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from textwrap import wrap
 
 from django.conf import settings
+from django.core.exceptions import MiddlewareNotUsed
 from django.db import connections
+from django.http import HttpRequest
+from django.http.response import HttpResponseBase
 from django.utils import termcolors
+from django.utils.deprecation import MiddlewareMixin
 
-from . qc_settings import QC_SETTINGS
+from .qc_settings import QC_SETTINGS
 
-try:
-    from django.utils.deprecation import MiddlewareMixin
-except ImportError:
-    MiddlewareMixin = object
+# A read is a statement that *starts* with SELECT (so ``UPDATE ... (SELECT ...)``
+# is still a write); case-insensitive so raw lowercase SQL is classified too.
+READ_QUERY_REGEX = re.compile(r"^\s*SELECT\b", re.IGNORECASE)
+# Group 1 is the body of the WHERE clause, up to any trailing clause keyword.
+WHERE_CLAUSE_REGEX = re.compile(
+    r"\s+WHERE\s+(.*?)(?=\s+(?:GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET)\b|$)",
+    re.DOTALL,
+)
+ID_REGEX = re.compile(r'(\s*[a-zA-Z_."]+?(?:_id|\."id)"\s*=\s*)\d+(\s*)')
+
+PHASES = ("request", "response")
+TABLE_RULE = "|------|-----------|----------|----------|----------|------------|\n"
+TABLE_HEADER = "| Type | Database  |   Reads  |  Writes  |  Totals  | Duplicates |\n"
+REQUEST_ATTR = "_querycount_stats"
+
+white = termcolors.make_style(opts=("bold",), fg="white")
+red = termcolors.make_style(opts=("bold",), fg="red")
+yellow = termcolors.make_style(opts=("bold",), fg="yellow")
+green = termcolors.make_style(fg="green")
+
+
+@dataclass
+class DBStats:
+    """Query counts for one database alias in one phase."""
+
+    reads: int = 0
+    writes: int = 0
+    duplicates: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.reads + self.writes
+
+
+@dataclass
+class RequestStats:
+    """Everything querycount tracks for a single request."""
+
+    path: str
+    host: str | None = None
+    query_string: str = ""
+    start_time: float = field(default_factory=timeit.default_timer)
+    end_time: float | None = None
+    # Number of queries already logged per alias when the request phase ran.
+    offsets: dict[str, int] = field(default_factory=dict)
+    phases: dict[str, dict[str, DBStats]] = field(
+        default_factory=lambda: {phase: {} for phase in PHASES}
+    )
+    queries: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def elapsed(self) -> float:
+        return 0.0 if self.end_time is None else self.end_time - self.start_time
+
+    @property
+    def total(self) -> int:
+        return sum(s.total for phase in self.phases.values() for s in phase.values())
+
+    @property
+    def url(self) -> str:
+        url = f"http://{self.host}{self.path}" if self.host else self.path
+        return f"{url}?{self.query_string}" if self.query_string else url
+
+
+# -- SQL analysis --------------------------------------------------------------
+
+
+def is_read(sql: str) -> bool:
+    return READ_QUERY_REGEX.search(sql) is not None
+
+
+def normalize_sql(sql: str) -> str:
+    """Replace ``<something>_id = <number>`` in the WHERE clause with ``#number#``.
+
+    Queries that differ only by such ids then compare equal, which exposes
+    N+1 query patterns as duplicates.
+    """
+    match = WHERE_CLAUSE_REGEX.search(sql)
+    if match is None:
+        return sql
+    start, end = match.span(1)
+    return sql[:start] + ID_REGEX.sub(r"\1#number#\2", sql[start:end]) + sql[end:]
+
+
+def ignore_sql(sql: str) -> bool:
+    return any(re.search(pattern, sql) for pattern in QC_SETTINGS["IGNORE_SQL_PATTERNS"])
+
+
+def ignore_request(path: str) -> bool:
+    return any(re.match(pattern, path) for pattern in QC_SETTINGS["IGNORE_REQUEST_PATTERNS"])
+
+
+def count_queries(sqls: Iterable[str | None]) -> tuple[DBStats, Counter[str]]:
+    """Classify and de-duplicate a sequence of SQL strings."""
+    stats = DBStats()
+    counter: Counter[str] = Counter()
+    for sql in sqls:
+        sql = sql or ""
+        if ignore_sql(sql):
+            continue
+        if is_read(sql):
+            stats.reads += 1
+        else:
+            stats.writes += 1
+        counter[normalize_sql(sql)] += 1
+    stats.duplicates = sum(count for count in counter.values() if count > 1)
+    return stats, counter
+
+
+def record_phase(stats: RequestStats, phase: str) -> None:
+    """Count queries logged on each connection since the previous phase."""
+    for conn in connections.all(initialized_only=True):
+        logged = [q.get("sql") for q in conn.queries]
+        if phase == "request":
+            start = 0
+            stats.offsets[conn.alias] = len(logged)
+        else:
+            start = stats.offsets.get(conn.alias, 0)
+        db_stats, counter = count_queries(logged[start:])
+        stats.phases[phase][conn.alias] = db_stats
+        stats.queries.update(counter)
+
+
+# -- Output --------------------------------------------------------------------
+
+
+def colorize(text: str, metric: int) -> str:
+    thresholds = QC_SETTINGS["THRESHOLDS"]
+    if metric > thresholds["HIGH"]:
+        return red(text)
+    if metric > thresholds["MEDIUM"]:
+        return yellow(text)
+    return green(text)
+
+
+def format_table(stats: RequestStats) -> str:
+    output = white(f"\n{stats.url}\n") + TABLE_RULE + TABLE_HEADER + TABLE_RULE
+    for phase in PHASES:
+        for db, s in stats.phases[phase].items():
+            if s.total == 0:
+                continue
+            line = (
+                f"|{phase.upper()[:4]:^6}|{db:^11}|{s.reads:^10}|{s.writes:^10}"
+                f"|{s.total:^10}|{s.duplicates:^12}|\n"
+            )
+            output += colorize(line, s.total) + TABLE_RULE
+    return output
+
+
+def format_duplicates(stats: RequestStats) -> str:
+    """List the most common queries, if ``DISPLAY_DUPLICATES`` is set."""
+    limit = QC_SETTINGS["DISPLAY_DUPLICATES"]
+    if not limit:
+        return ""
+    output = ""
+    for query, count in stats.queries.most_common(limit):
+        lines = [f"\nExecuted {count} time(s).", *wrap(query)]
+        output += colorize("\n".join(lines) + "\n", count)
+    return output
+
+
+def format_report(stats: RequestStats) -> str:
+    summary = colorize(f"Total queries: {stats.total} in {stats.elapsed:.4f}s \n\n", stats.total)
+    return format_table(stats) + summary + format_duplicates(stats)
+
+
+def should_log(stats: RequestStats) -> bool:
+    thresholds = QC_SETTINGS["THRESHOLDS"]
+    return (
+        stats.elapsed >= thresholds["MIN_TIME_TO_LOG"]
+        and stats.total >= thresholds["MIN_QUERY_COUNT_TO_LOG"]
+    )
+
+
+# -- Middleware ----------------------------------------------------------------
 
 
 class QueryCountMiddleware(MiddlewareMixin):
-    """This middleware prints the number of database queries for each http
-    request and response. This code is adapted from: http://goo.gl/UUKN0r.
+    """Print DB query counts for each request to stderr (DEBUG only).
 
-    NOTE: This middleware is predominately written in the pre-Django 1.10 style,
-    and uses the MiddlewareMixin for compatibility:
-
-    https://docs.djangoproject.com/en/1.11/topics/http/middleware/#upgrading-pre-django-1-10-style-middleware
-
+    Raises ``MiddlewareNotUsed`` when ``DEBUG`` is off, so Django removes it
+    from the middleware chain entirely.
     """
 
-    READ_QUERY_REGEX = re.compile(r'SELECT\s+.*')
-    WHERE_CLAUSE_REGEX = re.compile(r'(\s+WHERE\s+)(.*)(\s+(?:GROUP|ORDER|HAVING)\s+)*')
-    ID_REGEX = re.compile(r'(\s*[a-zA-Z_."]+?(?:_id|\."id)"\s*=\s*)\d+(\s*)')
+    def __init__(self, get_response: Callable[[HttpRequest], HttpResponseBase]) -> None:
+        if not settings.DEBUG:
+            raise MiddlewareNotUsed("querycount only runs when DEBUG is True")
+        super().__init__(get_response)
 
-    def __init__(self, *args, **kwargs):
-        # Call super first, so the MiddlewareMixin's __init__ does its thing.
-        super(QueryCountMiddleware, self).__init__(*args, **kwargs)
+    def process_request(self, request: HttpRequest) -> None:
+        if ignore_request(request.path):
+            return
+        stats = RequestStats(
+            path=request.path,
+            host=request.META.get("HTTP_HOST"),
+            query_string=request.META.get("QUERY_STRING", ""),
+        )
+        record_phase(stats, "request")
+        setattr(request, REQUEST_ATTR, stats)
 
-        if settings.DEBUG:
-            self.request_path = None
-            self.stats = {"request": {}, "response": {}}
-            self.dbs = [c.alias for c in connections.all()]
-            self.queries = Counter()
-            self._reset_stats()
+    def process_response(
+        self, request: HttpRequest, response: HttpResponseBase
+    ) -> HttpResponseBase:
+        stats: RequestStats | None = getattr(request, REQUEST_ATTR, None)
+        if stats is None:
+            return response
 
-            self._start_time = None
-            self._end_time = None
-            self.host = None  # The HTTP_HOST pulled from the request
+        stats.end_time = timeit.default_timer()
+        record_phase(stats, "response")
 
-            # colorizing methods
-            self.white = termcolors.make_style(opts=('bold',), fg='white')
-            self.red = termcolors.make_style(opts=('bold',), fg='red')
-            self.yellow = termcolors.make_style(opts=('bold',), fg='yellow')
-            self.green = termcolors.make_style(fg='green')
+        header = QC_SETTINGS["RESPONSE_HEADER"]
+        if header is not None:
+            response[header] = str(stats.total)
 
-            # query type detection regex
-            # TODO: make stats classification regex more robust
-            self.threshold = QC_SETTINGS['THRESHOLDS']
-
-    def _reset_stats(self):
-        self.stats = {"request": {}, "response": {}}
-        for alias in self.dbs:
-            self.stats["request"][alias] = {'writes': 0, 'reads': 0, 'total': 0}
-            self.stats["response"][alias] = {'writes': 0, 'reads': 0, 'total': 0}
-        self.queries = Counter()
-
-    def _count_queries(self, which):
-        for c in connections.all():
-            for q in c.queries:
-                sql = q.get('sql')
-                if not self._ignore_sql(q):
-                    if sql and self.READ_QUERY_REGEX.search(sql) is not None:
-                        self.stats[which][c.alias]['reads'] += 1
-                    else:
-                        self.stats[which][c.alias]['writes'] += 1
-                    self.stats[which][c.alias]['total'] += 1
-
-                    # Replace <some_id>=<some_number> with <some_id>=#number#
-                    # in the WHERE clause to find duplicates that only
-                    # vary by <some_number>, indicating N+1 condition.
-                    where_clause_match = self.WHERE_CLAUSE_REGEX.search(sql)
-                    if where_clause_match:
-                        criteria_clause = self.ID_REGEX.sub(
-                            r'\1#number#\2', where_clause_match.group(2))
-                        repl = 'r\1{}\3' if where_clause_match.group(3) else r'\1{}'
-                        sql = self.WHERE_CLAUSE_REGEX.sub(
-                            repl.format(criteria_clause), sql)
-
-                    self.queries[sql] += 1
-
-            duplicates = sum(count for sql, count in self.queries.most_common() if count > 1)
-            self.stats[which][c.alias]['duplicates'] = duplicates
-
-    def _ignore_request(self, path):
-        """Check to see if we should ignore the request."""
-        return any([
-            re.match(pattern, path) for pattern in QC_SETTINGS['IGNORE_REQUEST_PATTERNS']
-        ])
-
-    def _ignore_sql(self, query):
-        """Check to see if we should ignore the sql query."""
-        return any([
-            re.search(pattern, query.get('sql')) for pattern in QC_SETTINGS['IGNORE_SQL_PATTERNS']
-        ])
-
-    def process_request(self, request):
-        if settings.DEBUG and not self._ignore_request(request.path):
-            self.host = request.META.get('HTTP_HOST', None)
-            self.request_path = request.path
-            self.query_string = request.META['QUERY_STRING']
-            self._start_time = timeit.default_timer()
-            self._count_queries("request")
-
-    def process_response(self, request, response):
-        if settings.DEBUG and not self._ignore_request(request.path):
-            self.request_path = request.path
-            self._end_time = timeit.default_timer()
-            self._count_queries("response")
-
-            # Add query count header, if enabled
-            if QC_SETTINGS['RESPONSE_HEADER'] is not None:
-                response[QC_SETTINGS['RESPONSE_HEADER']] = self._calculate_num_queries()
-
-            self.print_num_queries()
-            self._reset_stats()
-
+        # runserver prints its output to stderr, so we do too.
+        if should_log(stats):
+            sys.stderr.write(format_report(stats))
         return response
-
-    def _stats_table(self, which, path='', output=None):
-        if output is None:
-            if self.host:
-                host_string = 'http://{0}{1}'.format(self.host, self.request_path)
-            else:
-                host_string = self.request_path
-
-            if self.query_string:
-                host_string += '?{0}'.format(self.query_string)
-
-            output = self.white('\n{0}\n'.format(host_string))
-            output += "|------|-----------|----------|----------|----------|------------|\n"
-            output += "| Type | Database  |   Reads  |  Writes  |  Totals  | Duplicates |\n"
-            output += "|------|-----------|----------|----------|----------|------------|\n"
-
-        for db, stats in self.stats[which].items():
-            if stats['total'] > 0:
-                line = "|{w}|{db}|{reads}|{writes}|{total}|{duplicates}|\n".format(
-                    w=which.upper()[:4].center(6),
-                    db=db.center(11),
-                    reads=str(stats['reads']).center(10),
-                    writes=str(stats['writes']).center(10),
-                    total=str(stats['total']).center(10),
-                    duplicates=str(stats['duplicates']).center(12)
-                )
-                output += self._colorize(line, stats['total'])
-                output += "|------|-----------|----------|----------|----------|------------|\n"
-        return output
-
-    def _duplicate_queries(self, output):
-        """Appends the most common duplicate queries to the given output."""
-        if QC_SETTINGS['DISPLAY_DUPLICATES']:
-            for query, count in self.queries.most_common(QC_SETTINGS['DISPLAY_DUPLICATES']):
-                lines = ['\nExecuted {0} time(s).'.format(count)]
-                lines += wrap(query)
-                lines = "\n".join(lines) + "\n"
-                output += self._colorize(lines, count)
-        return output
-
-    def _totals(self, which):
-        reads = 0
-        writes = 0
-        for db, stats in self.stats[which].items():
-            reads += stats['reads']
-            writes += stats['writes']
-        return (reads, writes, reads + writes)
-
-    def _colorize(self, output, metric):
-        if metric > self.threshold['HIGH']:
-            output = self.red(output)
-        elif metric > self.threshold['MEDIUM']:
-            output = self.yellow(output)
-        else:
-            output = self.green(output)
-        return output
-
-    def print_num_queries(self):
-        # Request data
-        output = self._stats_table("request")
-
-        # Response data
-        output = self._stats_table("response", output=output)
-
-        # Summary of both
-        if self._end_time and self._start_time:
-            elapsed = self._end_time - self._start_time
-        else:
-            elapsed = 0
-        
-        count = self._calculate_num_queries()
-
-        sum_output = 'Total queries: {0} in {1:.4f}s \n\n'.format(count, elapsed)
-        sum_output = self._colorize(sum_output, count)
-        sum_output = self._duplicate_queries(sum_output)
-
-        # runserver just prints its output to sys.stderr, so we'll do that too.
-        if elapsed >= self.threshold['MIN_TIME_TO_LOG'] and count >= self.threshold['MIN_QUERY_COUNT_TO_LOG']:
-            sys.stderr.write(output)
-            sys.stderr.write(sum_output)
-
-    def _calculate_num_queries(self):
-        """
-        Calculate the total number of request and response queries.
-        Used for count header and count table.
-        """
-        request_totals = self._totals("request")
-        response_totals = self._totals("response")
-
-        return request_totals[2] + response_totals[2]  # sum total queries
