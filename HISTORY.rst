@@ -1,10 +1,49 @@
 History
 -------
 
+1.0.0
++++++
+
+**Breaking changes**
+
+- Requires Python 3.12+ and Django 5.2+ (tested on Django 5.2, 6.0, and 6.1).
+- Removed the legacy ``QUERYCOUNT_THRESHOLDS`` setting. Use ``QUERYCOUNT['THRESHOLDS']``.
+- Removed the legacy ``QUERYCOUNT['IGNORE_PATTERNS']`` setting. It was already
+  silently ignored; use ``QUERYCOUNT['IGNORE_REQUEST_PATTERNS']``.
+- The middleware raises ``MiddlewareNotUsed`` when ``DEBUG`` is off, instead
+  of staying in the chain and doing nothing.
+- Internal helpers changed. ``print_num_queries()`` and the ``_stats_table``-style
+  methods are replaced by module-level functions in ``querycount.middleware``.
+
+**Fixed**
+
+- Thread safety: per-request state is stored on the request, not on the
+  shared middleware instance, so concurrent requests no longer corrupt each
+  other's counts.
+- N+1 normalization of ``WHERE`` clauses with a trailing ``ORDER BY`` /
+  ``GROUP BY`` / ``HAVING`` / ``LIMIT``. The replacement string was broken
+  and the regex was too greedy.
+- Queries that ran before the middleware (the REQUEST phase) were counted
+  twice and reported as duplicates.
+- Duplicate counts no longer leak across database aliases.
+- Read/write detection is case-insensitive, and a write containing a
+  sub-``SELECT`` is no longer counted as a read.
+- Settings reset to their defaults when ``QUERYCOUNT`` changes (e.g. after
+  ``override_settings``), and a partial ``THRESHOLDS`` dict merges with the
+  defaults.
+
+**Changed**
+
+- Packaging moved from ``setup.py`` to ``pyproject.toml`` (hatchling), and
+  ``Django>=5.2`` is declared as a dependency.
+- Type hints throughout, and ships ``py.typed``.
+- Tests moved out of the installed package into ``tests/``, run with pytest
+  (100% coverage). Added a ``Makefile`` and GitHub Actions CI.
+
 0.8.3
 +++++
 
-- Include querystring in host output ([PR #17])
+- Include querystring in host output (`PR #17 <https://github.com/bradmontgomery/django-querycount/pull/17>`_)
 
 0.8.2
 +++++
@@ -26,7 +65,7 @@ History
 0.7.0
 +++++
 
-- Introduced the [RESPONSE_HEADER Setting in #15](https://github.com/bradmontgomery/django-querycount/pull/15). Thanks @LifeCoder45!
+- Introduced the ``RESPONSE_HEADER`` setting in `PR #15 <https://github.com/bradmontgomery/django-querycount/pull/15>`_. Thanks @LifeCoder45!
 
 0.6.0
 +++++
