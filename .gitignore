@@ -2,3 +2,12 @@
 *.swp
 .cache/*
 .vscode/*
+__pycache__/
+.venv/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
+.pytest_cache/
+.ruff_cache/

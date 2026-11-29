@@ -1,0 +1,79 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "django-querycount"
+dynamic = ["version"]
+description = "Middleware that prints the number of DB queries to the runserver console."
+readme = "README.rst"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE.txt"]
+authors = [{ name = "Brad Montgomery", email = "brad@bradmontgomery.net" }]
+keywords = ["django", "querycount", "database", "performance"]
+dependencies = ["Django>=5.2"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Web Environment",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/bradmontgomery/django-querycount"
+Source = "https://github.com/bradmontgomery/django-querycount"
+Issues = "https://github.com/bradmontgomery/django-querycount/issues"
+Changelog = "https://github.com/bradmontgomery/django-querycount/blob/main/HISTORY.rst"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-django>=4.9",
+    "pytest-cov>=6",
+    "ruff>=0.8",
+    "ty",
+]
+
+[tool.hatch.version]
+path = "querycount/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+exclude = ["screenshot.png", ".github/", "uv.lock"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["querycount"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.settings"
+testpaths = ["tests"]
+addopts = "--cov=querycount --cov-report=term-missing --cov-fail-under=90"
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C90"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
+
+[tool.ty.environment]
+python-version = "3.12"

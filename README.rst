@@ -1,38 +1,64 @@
 Django Querycount
 =================
 
-|version| |license|
+|version| |license| |ci|
 
-Inspired by `this post by David Szotten <http://goo.gl/UUKN0r>`_, this project
-gives you a middleware that prints DB query counts in Django's runserver
-console output.
+A middleware that prints DB query counts in Django's runserver console output.
+Originally inspired by a blog post by David Szotten.
 
 |screenshot|
+
+
+Requirements
+------------
+
+- Python 3.12+
+- Django 5.2+ (tested on Django 5.2, 6.0, and 6.1)
 
 
 Installation
 ------------
 
+::
+
     pip install django-querycount
 
-Just add ``querycount.middleware.QueryCountMiddleware`` to your
-``MIDDLEWARE``.
+Add ``querycount.middleware.QueryCountMiddleware`` to your ``MIDDLEWARE``.
 
-Notice that django-querycount is hard coded to work only in DEBUG mode set to true
+django-querycount only runs when ``DEBUG = True``. When ``DEBUG`` is off, the
+middleware raises Django's ``MiddlewareNotUsed`` and is removed from the
+middleware chain.
+
+
+Output
+------
+
+For each request, the console shows a table with one row per database alias
+and phase:
+
+``REQU`` (request)
+    Queries that ran *before* the request reached this middleware (e.g. in
+    middleware listed earlier in ``MIDDLEWARE``).
+``RESP`` (response)
+    Queries that ran after that point: views, templates, and later middleware.
+
+Each row shows reads, writes, totals, and *duplicates*: queries that ran more
+than once. Integer ids in ``WHERE`` clauses are normalized, so N+1 query
+patterns show up as duplicates.
+
 
 Settings
 --------
 
-There are two possible settings for this app: The first defines threshold
-values used to color output, while the second allows you customize requests
-that will be ignored by the middleware.  The default settings are::
+All settings live in a single ``QUERYCOUNT`` dict. Any key you leave out keeps
+its default. The defaults are::
 
     QUERYCOUNT = {
         'THRESHOLDS': {
             'MEDIUM': 50,
             'HIGH': 200,
-            'MIN_TIME_TO_LOG':0,
-            'MIN_QUERY_COUNT_TO_LOG':0
+            'MIN_TIME_TO_LOG': 0,
+            'MIN_QUERY_COUNT_TO_LOG': 0
         },
         'IGNORE_REQUEST_PATTERNS': [],
         'IGNORE_SQL_PATTERNS': [],
@@ -40,78 +66,99 @@ that will be ignored by the middleware.  The default settings are::
         'RESPONSE_HEADER': 'X-DjangoQueryCount-Count'
     }
 
+``THRESHOLDS``
+    ``MEDIUM`` and ``HIGH`` set how many queries count as medium or high,
+    which controls the color-coded output. Output is only printed when the
+    request took at least ``MIN_TIME_TO_LOG`` seconds *and* ran at least
+    ``MIN_QUERY_COUNT_TO_LOG`` queries. You can supply only the keys you want
+    to change; the rest keep their defaults.
 
-The ``QUERYCOUNT['THRESHOLDS']`` settings will determine how many queries are
-interpreted as high or medium (and the color-coded output). In previous versions
-of this app, this settings was called ``QUERYCOUNT_THRESHOLDS`` and that setting
-is still supported.
+``IGNORE_REQUEST_PATTERNS``
+    A list of regex patterns matched against each request's path. Matching
+    requests are skipped. For example, to bypass the middleware for the admin::
 
-The ``QUERYCOUNT['IGNORE_REQUEST_PATTERNS']`` setting allows you to define a list of
-regexp patterns that get applied to each request's path. If there is a match,
-the middleware will not be applied to that request. For example, the following
-setting would bypass the querycount middleware for all requests to the admin::
+        QUERYCOUNT = {
+            'IGNORE_REQUEST_PATTERNS': [r'^/admin/']
+        }
 
-    QUERYCOUNT = {
-        'IGNORE_REQUEST_PATTERNS': [r'^/admin/']
-    }
+``IGNORE_SQL_PATTERNS``
+    A list of regex patterns. SQL queries that match are left out of the
+    counts. For example, to ignore django-silk's own queries::
 
-The ``QUERYCOUNT['IGNORE_SQL_PATTERNS']`` setting allows you to define a list of
-regexp patterns that ignored to statistic sql query count. For example, the following
-setting would bypass the querycount middleware for django-silk sql query::
+        QUERYCOUNT = {
+            'IGNORE_SQL_PATTERNS': [r'silk_']
+        }
 
-    QUERYCOUNT = {
-        'IGNORE_SQL_PATTERNS': [r'silk_']
-    }
+``DISPLAY_DUPLICATES``
+    Controls how many of the most common duplicate queries are printed. When
+    ``None`` (the default), duplicate queries are not printed. Otherwise this
+    should be an integer. For example, to always print the 5 most duplicated
+    queries::
 
-The ``QUERYCOUNT['RESPONSE_HEADER']`` setting allows you to define a custom response
-header that contains the total number of queries executed. To disable this header, 
-the supply ``None`` as the value::
+        QUERYCOUNT = {
+            'DISPLAY_DUPLICATES': 5,
+        }
 
-    QUERYCOUNT = {
-        'RESPONSE_HEADER': None
-    }
+``RESPONSE_HEADER``
+    The name of a response header that holds the total number of queries
+    executed. Set it to ``None`` to disable the header::
 
-**New in 0.4.0**. The ``QUERYCOUNT['DISPLAY_DUPLICATES']`` setting allows you
-to control how the most common duplicate queries are displayed. If the setting
-is ``None`` (the default), duplicate queries are not displayed. Otherwise, this
-should be an integer. For example, the following setting would always print the
-5 most duplicated queries::
+        QUERYCOUNT = {
+            'RESPONSE_HEADER': None
+        }
 
-    QUERYCOUNT = {
-        'DISPLAY_DUPLICATES': 5,
-    }
+Removed in 1.0.0
+~~~~~~~~~~~~~~~~
+
+These settings are no longer read:
+
+- ``QUERYCOUNT_THRESHOLDS``: use ``QUERYCOUNT['THRESHOLDS']``.
+- ``QUERYCOUNT['IGNORE_PATTERNS']``: use ``QUERYCOUNT['IGNORE_REQUEST_PATTERNS']``.
 
 
-License
--------
+Development
+-----------
 
-This code is distributed under the terms of the MIT license.
+This project uses `uv <https://docs.astral.sh/uv/>`_ and a ``Makefile``::
 
-Testing
--------
+    make install    # create the dev virtualenv from uv.lock
+    make check      # lint (ruff) + type-check (ty) + tests with coverage
+    make test       # pytest (fails below 90% coverage)
+    make matrix     # run the tests against Django 5.2, 6.0, and 6.1
+    make format     # auto-format and auto-fix with ruff
+    make build      # build sdist + wheel and run twine check
 
-Run `python manage.py test querycount` to run the tests. Note that this will
-modify your settings so that your project is in DEBUG mode for the duration
-of the `querycount` tests.
-
-(side-note: this project needs better tests; for the moment, there are only
-smoke tests that set up the middleware and call two simple test views).
+The tests live in ``tests/`` and use ``tests/settings.py``, so you don't need a
+Django project to run them. GitHub Actions runs the full Python × Django matrix
+on every push and pull request.
 
 
 Contributing
 ------------
 
-Bug fixes and new features are welcome! Fork this project and send a Pull Request
-to have your work included. Be sure to add yourself to ``AUTHORS.rst``.
+Bug fixes and new features are welcome! Fork this project and send a Pull
+Request to have your work included. Please run ``make check`` first, and add
+yourself to ``AUTHORS.rst``.
 
 
-.. |version| image:: http://img.shields.io/pypi/v/django-querycount.svg?style=flat-square
+License
+-------
+
+This code is distributed under the terms of the MIT license. See
+``LICENSE.txt``.
+
+
+.. |version| image:: https://img.shields.io/pypi/v/django-querycount.svg?style=flat-square
     :alt: Current Release
-    :target: https://pypi.python.org/pypi/django-querycount/
+    :target: https://pypi.org/project/django-querycount/
 
-.. |license| image:: http://img.shields.io/pypi/l/django-querycount.svg?style=flat-square
+.. |license| image:: https://img.shields.io/pypi/l/django-querycount.svg?style=flat-square
     :alt: License
-    :target: https://pypi.python.org/pypi/django-querycount/
+    :target: https://pypi.org/project/django-querycount/
 
-.. |screenshot| image:: screenshot.png
+.. |ci| image:: https://github.com/bradmontgomery/django-querycount/actions/workflows/ci.yml/badge.svg
+    :alt: CI
+    :target: https://github.com/bradmontgomery/django-querycount/actions/workflows/ci.yml
+
+.. |screenshot| image:: https://raw.githubusercontent.com/bradmontgomery/django-querycount/main/screenshot.png
     :alt: django-querycount in action
